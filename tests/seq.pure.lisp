@@ -213,6 +213,138 @@
     (((list 3 2 1 4)) '(1 2 3 4) :test #'equal)
     (((vector 3 1 2 4)) #(1 2 3 4) :test #'equalp)))
 
+;;; MERGE has a transform which fires when the result type is known at
+;;; compile time. A constant result type says nothing at all about the
+;;; types of the sequences being merged -- (MERGE 'VECTOR list1 list2
+;;; #'<) is perfectly legal -- so every case below is exercised both
+;;; with inputs which already match the result type and with inputs
+;;; which don't, under a policy which inlines the merge loop and one
+;;; which calls it out of line.
+(deftype merge-test-listoid () 'list)
+
+(with-test (:name (merge :transform))
+  (flet ((try (result-type make-a make-b pred key expected
+               &key (test #'equalp))
+           (dolist (policy '(((speed 3) (space 0))     ; inline expansion
+                             ((speed 1) (space 3))     ; out-of-line call
+                             ((speed 0) (space 0) (safety 3))))
+             (let* ((fun (checked-compile
+                          `(lambda (a b pred key)
+                             (declare (optimize ,@policy))
+                             (merge ',result-type a b pred :key key))))
+                    (result (funcall fun (funcall make-a) (funcall make-b)
+                                     pred key)))
+               ;; If a full call to MERGE were left behind these tests
+               ;; would not be testing the transform at all.
+               (assert (not (ctu:find-named-callees fun :name 'merge)))
+               (assert (typep result result-type))
+               (assert (funcall test result expected)))
+             ;; ... and with no :KEY argument supplied at all.
+             (when (null key)
+               (let* ((fun (checked-compile
+                            `(lambda (a b pred)
+                               (declare (optimize ,@policy))
+                               (merge ',result-type a b pred))))
+                      (result (funcall fun (funcall make-a) (funcall make-b)
+                                       pred)))
+                 (assert (typep result result-type))
+                 (assert (funcall test result expected)))))))
+    (macrolet ((l (&rest elements) `(lambda () (list ,@elements)))
+               (v (&rest elements) `(lambda () (vector ,@elements)))
+               (s (string) `(lambda () (copy-seq ,string))))
+      ;; LIST results, from lists, from vectors, and from a mixture.
+      (dolist (type '(list merge-test-listoid))
+        (try type (l 1 3) (l 2 4) #'< nil '(1 2 3 4) :test #'equal)
+        (try type (v 1 3) (v 2 4) '< nil '(1 2 3 4) :test #'equal)
+        (try type (l 1 3) (v 2 4) #'< nil '(1 2 3 4) :test #'equal)
+        (try type (s "ac") (s "b") #'char< nil '(#\a #\b #\c) :test #'equal)
+        (try type (l) (l) #'< nil '() :test #'equal)
+        (try type (l 1 -3) (l -2 4) #'< 'abs '(1 -2 -3 4) :test #'equal)
+        (try type (l 1 -3) (l -2 4) '< #'abs '(1 -2 -3 4) :test #'equal))
+      ;; Vector results with an element type of T.
+      (dolist (type '(vector simple-vector (vector t) (simple-array t (*))))
+        (try type (l 1 3) (l 2 4) #'< nil #(1 2 3 4))
+        (try type (v 1 3) (v 2 4) '< nil #(1 2 3 4))
+        (try type (l 1 -3) (v -2 4) #'< 'abs #(1 -2 -3 4))
+        (try type (l) (l) #'< nil #()))
+      ;; Vector results with a specialized element type.
+      (try '(simple-array fixnum (*)) (l 1 3) (v 2 4) #'< nil #(1 2 3 4))
+      (try '(vector double-float) (l 1d0 3d0) (v 2d0 4d0) #'< nil
+           #(1d0 2d0 3d0 4d0))
+      (try '(simple-array single-float (*)) (l 1f0 -3f0) (l -2f0 4f0) #'< 'abs
+           #(1f0 -2f0 -3f0 4f0))
+      (try 'bit-vector (l 0 1) (l 0 1) #'< nil #*0011)
+      (try 'simple-bit-vector (v 0 1) (v 0 1) '< nil #*0011)
+      (try '(vector (unsigned-byte 8)) (l 1 3) (l 2 4) #'< nil #(1 2 3 4))
+      ;; String results, including from a list of characters.
+      (dolist (type '(string simple-string (simple-string) (vector character)))
+        (try type (s "ac") (s "b") #'char< nil "abc" :test #'string=)
+        (try type (l #\a #\c) (l #\b) #'char< nil "abc" :test #'string=))
+      (try 'base-string (s "ac") (s "b") #'char< nil "abc" :test #'string=)
+      (try 'simple-base-string (l #\a #\c) (s "b") #'char< nil "abc"
+           :test #'string=)
+      ;; Inputs which are vectors, but not simple ones.
+      (try 'simple-vector
+           (lambda () (make-array 4 :fill-pointer 2
+                                    :initial-contents '(1 3 99 99)))
+           (lambda () (make-array 2 :adjustable t :initial-contents '(2 4)))
+           #'< nil #(1 2 3 4))
+      (try '(simple-array double-float (*))
+           (lambda ()
+             (make-array 2 :displaced-to (make-array 4
+                                                    :element-type 'double-float
+                                                    :initial-contents
+                                                    '(0d0 1d0 3d0 0d0))
+                           :displaced-index-offset 1
+                           :element-type 'double-float))
+           (lambda () (list 2d0 4d0))
+           #'< nil #(1d0 2d0 3d0 4d0))
+      ;; MERGE is stable: an element of SEQUENCE1 precedes an
+      ;; equivalent element of SEQUENCE2.
+      (try 'list (l '(1 . :a) '(2 . :a)) (l '(1 . :b) '(2 . :b)) #'< 'car
+           '((1 . :a) (1 . :b) (2 . :a) (2 . :b)) :test #'equal)
+      (try 'simple-vector (v '(1 . :a) '(2 . :a)) (v '(1 . :b) '(2 . :b))
+           #'< #'car #((1 . :a) (1 . :b) (2 . :a) (2 . :b))))))
+
+;;; Result types which constrain the length of the result, or which
+;;; aren't sequence types at all, must be left to the full call, which
+;;; does the necessary checking.
+(with-test (:name (merge :transform :not-applicable))
+  (flet ((merger (result-type)
+           (checked-compile `(lambda (a b) (merge ',result-type a b #'<))
+                            :allow-style-warnings t)))
+    (assert (equal '(1 2 3 4) (funcall (merger 'cons) (list 1 3) (list 2 4))))
+    (assert (equal '() (funcall (merger 'null) '() '())))
+    (assert-error (funcall (merger 'null) (list 1) '()) type-error)
+    (assert (equal '(1 2 3) (funcall (merger '(cons t (cons t (cons t null))))
+                                     (list 1 3) (list 2))))
+    (assert-error (funcall (merger '(cons t (cons t (cons t null))))
+                           (list 1 3) (list 2 4))
+                  type-error)
+    (assert (equalp #(1 2 3 4) (funcall (merger '(vector t 4))
+                                        (list 1 3) (list 2 4))))
+    (assert-error (funcall (merger '(vector t 5)) (list 1 3) (list 2 4))
+                  type-error)
+    (assert-error (funcall (merger 'fixnum) '() '()) type-error))
+  ;; A non-constant result type can't be transformed either.
+  (checked-compile-and-assert ()
+      `(lambda (type a b) (merge type a b #'<))
+    (('list (list 1 3) (list 2 4)) '(1 2 3 4) :test #'equal)
+    (('vector (list 1 3) (list 2 4)) #(1 2 3 4) :test #'equalp)))
+
+;;; The compile-time diagnostic for merging into a vector which cannot
+;;; hold the elements must survive the transform.
+(with-test (:name (merge :transform :element-type-mismatch))
+  (multiple-value-bind (fun failure-p warnings)
+      (checked-compile `(lambda (a b)
+                          (declare ((vector (integer 0 10)) a b))
+                          (merge 'string a b #'<))
+                       :allow-warnings t)
+    (declare (ignore fun failure-p))
+    (assert (some (lambda (warning)
+                    (search "Can't merge" (princ-to-string warning)))
+                  warnings))))
+
 ;;; CSR broke FILL by not returning the sequence argument in a transform.
 (with-test (:name fill)
   (let* ((s1 (copy-seq "abcde"))

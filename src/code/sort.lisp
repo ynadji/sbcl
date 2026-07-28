@@ -96,8 +96,12 @@
            (merge-one list2 key2 list1) ; from list1
            (merge-one list1 key1 list2))))))
 
-;;; Convenience wrapper for CL:MERGE
-(declaim (inline merge-lists))
+;;; Convenience wrapper for CL:MERGE, and the expansion of the MERGE
+;;; transform for a LIST result type. MAYBE-INLINE rather than INLINE
+;;; because the transform makes it reachable from code compiled before
+;;; this file is, and because one extra call is nothing next to the
+;;; O(n) work in MERGE-LISTS*.
+(declaim (maybe-inline merge-lists))
 (defun merge-lists (list1 list2 test key)
   (cond ((null list1)
          list2)
@@ -334,47 +338,69 @@
 
 ;;;; merging
 
-(eval-when (:compile-toplevel :execute)
-
-;;; MERGE-VECTORS returns a new vector which contains an interleaving
-;;; of the elements of VECTOR-1 and VECTOR-2. Elements from VECTOR-2
-;;; are chosen only if they are strictly less than elements of
+;;; MERGE-VECTORS fills RESULT-VECTOR with an interleaving of the
+;;; elements of VECTOR-1 and VECTOR-2, and returns it. Elements from
+;;; VECTOR-2 are chosen only if they are strictly less than elements of
 ;;; VECTOR-1, (PRED ELT-2 ELT-1), as specified in the manual.
-(sb-xc:defmacro merge-vectors (vector-1 length-1 vector-2 length-2
-                               result-vector pred key access)
-  (let ((result-i (gensym))
-        (i (gensym))
-        (j (gensym)))
-    `(let* ((,result-i 0)
-            (,i 0)
-            (,j 0))
-       (declare (fixnum ,result-i ,i ,j))
-       (loop
-        (cond ((= ,i ,length-1)
-               (loop (if (= ,j ,length-2) (return))
-                     (setf (,access ,result-vector ,result-i)
-                           (,access ,vector-2 ,j))
-                     (incf ,result-i)
-                     (incf ,j))
-               (return ,result-vector))
-              ((= ,j ,length-2)
-               (loop (if (= ,i ,length-1) (return))
-                     (setf (,access ,result-vector ,result-i)
-                           (,access ,vector-1 ,i))
-                     (incf ,result-i)
-                     (incf ,i))
-               (return ,result-vector))
-              ((funcall2-using-key ,pred ,key
-                                   (,access ,vector-2 ,j) (,access ,vector-1 ,i))
-               (setf (,access ,result-vector ,result-i)
-                     (,access ,vector-2 ,j))
-               (incf ,j))
-              (t (setf (,access ,result-vector ,result-i)
-                       (,access ,vector-1 ,i))
-                 (incf ,i)))
-        (incf ,result-i)))))
+;;; RESULT-VECTOR must be at least as long as the sum of the lengths of
+;;; the two inputs.
+;;;
+;;; This is MAYBE-INLINE rather than a macro so that the deftransform for
+;;; MERGE has something to expand into: inlining it at a call site where
+;;; the vector types are known picks up the specialized accessors without
+;;; the compiler having to know anything about the shape of the loop.
+;;; Code which doesn't care to pay for that - MERGE itself, and the
+;;; transform when SPACE is being optimized - calls it, or the
+;;; SIMPLE-VECTOR instantiation below, out of line.
+(declaim (maybe-inline merge-vectors))
+(defun merge-vectors (vector-1 vector-2 result-vector pred key)
+  (declare (type vector vector-1 vector-2 result-vector)
+           (type function pred)
+           (type (or function null) key)
+           (dynamic-extent pred key)
+           (optimize speed))
+  (let ((length-1 (length vector-1))
+        (length-2 (length vector-2))
+        (result-i 0)
+        (i 0)
+        (j 0))
+    (declare (type index length-1 length-2 result-i i j))
+    (loop
+     (cond ((= i length-1)
+            (loop (when (= j length-2) (return))
+                  (setf (aref result-vector result-i) (aref vector-2 j))
+                  (incf result-i)
+                  (incf j))
+            (return result-vector))
+           ((= j length-2)
+            (loop (when (= i length-1) (return))
+                  (setf (aref result-vector result-i) (aref vector-1 i))
+                  (incf result-i)
+                  (incf i))
+            (return result-vector))
+           (t
+            (let ((elt-1 (aref vector-1 i))
+                  (elt-2 (aref vector-2 j)))
+              (cond ((if key
+                         (funcall pred (funcall key elt-2) (funcall key elt-1))
+                         (funcall pred elt-2 elt-1))
+                     (setf (aref result-vector result-i) elt-2)
+                     (incf j))
+                    (t
+                     (setf (aref result-vector result-i) elt-1)
+                     (incf i))))))
+     (incf result-i))))
 
-) ; EVAL-WHEN
+;;; The (VECTOR T) case is common enough to be worth an out-of-line
+;;; instantiation of its own: otherwise every element access goes
+;;; through HAIRY-DATA-VECTOR-REF.
+(defun merge-simple-vectors (vector-1 vector-2 result-vector pred key)
+  (declare (type simple-vector vector-1 vector-2 result-vector)
+           (type function pred)
+           (type (or function null) key)
+           (dynamic-extent pred key)
+           (inline merge-vectors))
+  (merge-vectors vector-1 vector-2 result-vector pred key))
 
 (defun merge (result-type sequence1 sequence2 predicate &key key)
   "Merge the sequences SEQUENCE1 and SEQUENCE2 destructively into a
@@ -383,8 +409,13 @@
   ;; ways. In decreasing order of estimated user astonishment, I note:
   ;; full calls to SPECIFIER-TYPE at runtime; copying input vectors
   ;; to lists before doing MERGE-LISTS -- WHN 2003-01-05
+  ;;
+  ;; The transform in seqtran.lisp avoids all of that when RESULT-TYPE
+  ;; is a compile-time constant naming LIST or a vector type; what is
+  ;; left here is the fully generic fallback.
   (declare (explicit-check))
   (declare (dynamic-extent predicate key))
+  (declare (inline merge-lists))
   (let ((type (specifier-type result-type))
         (pred-fun (%coerce-callable-to-fun predicate))
         ;; Avoid coercing NIL to a function since 2 out of 3 branches of the
@@ -430,20 +461,23 @@
       ((csubtypep type (specifier-type 'vector))
        (let* ((vector-1 (coerce sequence1 'vector))
               (vector-2 (coerce sequence2 'vector))
-              (length-1 (length vector-1))
-              (length-2 (length vector-2))
-              (result (make-sequence result-type (+ length-1 length-2))))
+              (result (the vector
+                           (make-sequence result-type
+                                          (+ (length vector-1)
+                                             (length vector-2))))))
          (if (and (simple-vector-p result)
                   (simple-vector-p vector-1)
                   (simple-vector-p vector-2))
-             (merge-vectors vector-1 length-1 vector-2 length-2
-                            result pred-fun key-fun svref)
+             (merge-simple-vectors vector-1 vector-2 result
+                                             pred-fun key-fun)
              ;; Some things that could improve the fancy vector case:
              ;; - recognize when the only fancy aspect of both inputs
              ;;   is that they have fill pointers.
              ;; - use the specialized reffer for inputs + output
-             (merge-vectors vector-1 length-1 vector-2 length-2
-                            result pred-fun key-fun aref))))
+             ;; The MERGE transform in seqtran does exactly that when the
+             ;; result type is known at compile time.
+             (merge-vectors vector-1 vector-2 result
+                                      pred-fun key-fun))))
       ((when-extended-sequence-type
            (result-type type :expandedp nil :prototype prototype)
          ;; This function has the EXPLICIT-CHECK declaration, so we

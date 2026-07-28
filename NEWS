@@ -9,6 +9,9 @@ changes in sbcl-2.6.7 relative to sbcl-2.6.6:
     project) provides alternative renderings of the SBCL manual as heavily
     linked PDF and HTML documents as well as Markdown and plain text.
   * new feature: DOCUMENTATION supports DOC-TYPE DECLARATION.
+  * optimization: MERGE with a constant result type no longer parses the type
+    specifier at runtime, and merges vectors using the accessors implied by
+    the result element type.  (lp#408889)
   * platform support:
     ** the SB-SIMD contrib now supports ARM64.  (Thanks to Sylvia Harrington)
     ** AVX512 instructions are now supported on X86-64.  (Thanks to Robert

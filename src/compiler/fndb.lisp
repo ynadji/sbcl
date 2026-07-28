@@ -1052,6 +1052,16 @@
   simple-vector
   (call no-verify-arg-count))
 
+(defknown sb-impl::merge-vectors
+  (vector vector vector function (or function null))
+  vector
+  (call no-verify-arg-count))
+
+(defknown sb-impl::merge-simple-vectors
+  (simple-vector simple-vector simple-vector function (or function null))
+  simple-vector
+  (call no-verify-arg-count))
+
 (defknown merge (type-specifier (modifying sequence) (modifying sequence)
                 (function-designator ((nth-arg 1 :sequence t :key :key)
                                       (nth-arg 2 :sequence t :key :key)))

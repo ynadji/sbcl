@@ -2989,6 +2989,72 @@
                        `(%concatenate-to-vector
                          ,vector-widetag ,@(coerce-constants vars 'list))))))))))
 
+;;; Return the element type specifier to use for the result of a MERGE
+;;; whose result type is the ctype TYPE, or NIL if that result can't be
+;;; built with a plain MAKE-ARRAY.
+(defun mergeable-vector-element-type (type)
+  (let* ((widetag (vector-specifier-widetag type))
+         (saetp (and widetag
+                     (find widetag sb-vm:*specialized-array-element-type-properties*
+                           :key #'sb-vm:saetp-typecode)))
+         ;; The (SIMPLE-ARRAY NIL (*)) case has a NIL specifier, and is
+         ;; not worth any trouble.
+         (specifier (and saetp (sb-vm:saetp-specifier saetp))))
+    (when (and specifier
+               ;; MAKE-ARRAY only makes simple arrays, and VECTOR-SPECIFIER-WIDETAG
+               ;; has already rejected anything with a dimension in it, which is
+               ;; what would require a length check.
+               (or (not (array-type-p type))
+                   (neq (array-type-complexp type) t)))
+      specifier)))
+
+;;; Note that a constant RESULT-TYPE tells us nothing at all about the
+;;; types of SEQUENCE1 and SEQUENCE2 -- (MERGE 'VECTOR list1 list2 #'<)
+;;; is perfectly legal -- so the inputs have to be coerced. When they
+;;; are already of the right type the COERCE transform makes that free.
+(deftransform merge ((result-type sequence1 sequence2 predicate &key key)
+                     ((constant-arg t) t t t &rest t)
+                     * :node node)
+  (let* ((spec (lvar-value result-type))
+         (type (ir1-transform-specifier-type spec)))
+    (cond
+      ;; Only exactly LIST can be done without a length check: NULL and
+      ;; CONS types constrain the length of the result, so leave those
+      ;; to the full call.
+      ((type= type (specifier-type 'list))
+       `(sb-impl::merge-lists (coerce sequence1 'list)
+                              (coerce sequence2 'list)
+                              (%coerce-callable-to-fun predicate)
+                              ;; MERGE-LISTS has no special case for a
+                              ;; missing key function.
+                              (if key (%coerce-callable-to-fun key) #'identity)))
+      (t
+       (let ((element-type (mergeable-vector-element-type type)))
+         (unless element-type
+           (give-up-ir1-transform))
+         ;; The IR2 hook which normally does this won't run, since the
+         ;; MERGE combination is about to go away.
+         (check-concatenate spec (list sequence1 sequence2) node "merge")
+         (let ((vector-type `(simple-array ,element-type (*)))
+               ;; Inlining picks up the specialized accessors, at the
+               ;; cost of a couple of dozen instructions.
+               (inlinep (policy node (> speed space))))
+           `(let* ((vector-1 (coerce sequence1 ',vector-type))
+                   (vector-2 (coerce sequence2 ',vector-type))
+                   (result (make-array (+ (length vector-1) (length vector-2))
+                                       :element-type ',element-type))
+                   (pred-fun (%coerce-callable-to-fun predicate))
+                   ;; Unlike MERGE-LISTS, the vector merge has a fast
+                   ;; path for a null key function.
+                   (key-fun (and key (%coerce-callable-to-fun key))))
+              (declare (type ,vector-type vector-1 vector-2 result)
+                       ,@(when inlinep
+                           '((inline sb-impl::merge-vectors))))
+              (,(if (and (not inlinep) (eq element-type t))
+                    'sb-impl::merge-simple-vectors
+                    'sb-impl::merge-vectors)
+               vector-1 vector-2 result pred-fun key-fun))))))))
+
 ;;;; CONS accessor DERIVE-TYPE optimizers
 
 ;;; Find a possible CAR type a variable bound to a constant list with
